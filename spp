@@ -1,0 +1,251 @@
+-- =============================================
+-- DATABASE SISTEM PEMBAYARAN SPP
+-- =============================================
+
+-- 1. TABEL MASTER DATA
+-- =============================================
+
+-- Tabel Siswa
+CREATE TABLE siswa (
+    nis VARCHAR(20) PRIMARY KEY,
+    nama VARCHAR(100) NOT NULL,
+    tingkat VARCHAR(10) NOT NULL, -- Kelas (1, 2, 3, dll)
+    jurusan VARCHAR(50),
+    tahun_masuk YEAR,
+    status ENUM('aktif', 'nonaktif') DEFAULT 'aktif',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+
+-- Tabel Tarif SPP
+CREATE TABLE tarif_spp (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    tingkat VARCHAR(10) NOT NULL,
+    jurusan VARCHAR(50),
+    nominal DECIMAL(10,2) NOT NULL,
+    tahun_ajaran VARCHAR(9) NOT NULL, -- Format: 2023/2024
+    berlaku_dari DATE,
+    berlaku_sampai DATE,
+    status ENUM('aktif', 'nonaktif') DEFAULT 'aktif',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Tabel Jenis Bantuan
+CREATE TABLE jenis_bantuan (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    nama_bantuan VARCHAR(100) NOT NULL,
+    jenis ENUM('penuh', 'sebagian', 'persentase') NOT NULL,
+    nominal DECIMAL(10,2) DEFAULT 0,
+    persentase DECIMAL(5,2) DEFAULT 0,
+    status ENUM('aktif', 'nonaktif') DEFAULT 'aktif'
+);
+
+-- 2. TABEL TRANSAKSI
+-- =============================================
+
+-- Tabel Pembayaran SPP
+CREATE TABLE pembayaran_spp (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    nis VARCHAR(20) NOT NULL,
+    tahun_ajaran VARCHAR(9) NOT NULL,
+    bulan_bayar SET('januari', 'februari', 'maret', 'april', 'mei', 'juni', 
+                   'juli', 'agustus', 'september', 'oktober', 'november', 'desember') NOT NULL,
+    nominal_spp DECIMAL(10,2) NOT NULL,
+    uang_makan DECIMAL(10,2) DEFAULT 0,
+    subsidi_uang_makan DECIMAL(10,2) DEFAULT 0,
+    uang_asrama DECIMAL(10,2) DEFAULT 0,
+    id_bantuan INT DEFAULT NULL,
+    nominal_bantuan DECIMAL(10,2) DEFAULT 0,
+    total_tagihan DECIMAL(10,2) NOT NULL,
+    total_bayar DECIMAL(10,2) NOT NULL,
+    sisa_tagihan DECIMAL(10,2) DEFAULT 0,
+    tanggal_bayar DATE NOT NULL,
+    metode_bayar ENUM('tunai', 'transfer', 'debet', 'kredit') DEFAULT 'tunai',
+    keterangan TEXT,
+    petugas VARCHAR(50),
+    status_bayar ENUM('lunas', 'cicil', 'pending') DEFAULT 'lunas',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    
+    FOREIGN KEY (nis) REFERENCES siswa(nis),
+    FOREIGN KEY (id_bantuan) REFERENCES jenis_bantuan(id)
+);
+
+-- Tabel Detail Pembayaran (untuk cicilan)
+CREATE TABLE detail_pembayaran (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    id_pembayaran INT NOT NULL,
+    cicilan_ke INT NOT NULL,
+    nominal_cicilan DECIMAL(10,2) NOT NULL,
+    tanggal_cicilan DATE NOT NULL,
+    keterangan VARCHAR(255),
+    
+    FOREIGN KEY (id_pembayaran) REFERENCES pembayaran_spp(id)
+);
+
+-- 3. QUERY UNTUK OPERASI PEMBAYARAN
+-- =============================================
+
+-- Insert Data Siswa
+INSERT INTO siswa (nis, nama, tingkat, jurusan, tahun_masuk) VALUES
+('2023001', 'Ahmad Rizki', '10', 'IPA', 2023),
+('2023002', 'Siti Nurhaliza', '11', 'IPS', 2022),
+('2023003', 'Budi Santoso', '12', 'Bahasa', 2021);
+
+-- Insert Tarif SPP
+INSERT INTO tarif_spp (tingkat, jurusan, nominal, tahun_ajaran, berlaku_dari, berlaku_sampai) VALUES
+('10', 'IPA', 500000.00, '2024/2025', '2024-07-01', '2025-06-30'),
+('11', 'IPA', 550000.00, '2024/2025', '2024-07-01', '2025-06-30'),
+('12', 'IPA', 600000.00, '2024/2025', '2024-07-01', '2025-06-30');
+
+-- Insert Jenis Bantuan
+INSERT INTO jenis_bantuan (nama_bantuan, jenis, nominal, persentase) VALUES
+('KIP (Kartu Indonesia Pintar)', 'penuh', 0, 100),
+('Beasiswa Prestasi', 'persentase', 0, 50),
+('Bantuan Yatim Piatu', 'nominal', 200000, 0);
+
+-- 4. STORED PROCEDURE UNTUK PEMBAYARAN
+-- =============================================
+
+DELIMITER //
+
+-- Procedure untuk mencatat pembayaran SPP
+CREATE PROCEDURE BayarSPP(
+    IN p_nis VARCHAR(20),
+    IN p_tahun_ajaran VARCHAR(9),
+    IN p_bulan_bayar SET('januari', 'februari', 'maret', 'april', 'mei', 'juni', 
+                        'juli', 'agustus', 'september', 'oktober', 'november', 'desember'),
+    IN p_uang_makan DECIMAL(10,2),
+    IN p_subsidi_uang_makan DECIMAL(10,2),
+    IN p_uang_asrama DECIMAL(10,2),
+    IN p_id_bantuan INT,
+    IN p_total_bayar DECIMAL(10,2),
+    IN p_metode_bayar VARCHAR(20),
+    IN p_petugas VARCHAR(50)
+)
+BEGIN
+    DECLARE v_nominal_spp DECIMAL(10,2);
+    DECLARE v_nominal_bantuan DECIMAL(10,2) DEFAULT 0;
+    DECLARE v_total_tagihan DECIMAL(10,2);
+    DECLARE v_sisa_tagihan DECIMAL(10,2);
+    DECLARE v_tingkat VARCHAR(10);
+    DECLARE v_jurusan VARCHAR(50);
+    
+    -- Ambil data siswa
+    SELECT tingkat, jurusan INTO v_tingkat, v_jurusan 
+    FROM siswa WHERE nis = p_nis;
+    
+    -- Ambil tarif SPP
+    SELECT nominal INTO v_nominal_spp 
+    FROM tarif_spp 
+    WHERE tingkat = v_tingkat 
+    AND tahun_ajaran = p_tahun_ajaran 
+    AND status = 'aktif';
+    
+    -- Hitung bantuan jika ada
+    IF p_id_bantuan IS NOT NULL THEN
+        SELECT 
+            CASE 
+                WHEN jenis = 'penuh' THEN v_nominal_spp
+                WHEN jenis = 'persentase' THEN (v_nominal_spp * persentase / 100)
+                WHEN jenis = 'nominal' THEN nominal
+                ELSE 0
+            END INTO v_nominal_bantuan
+        FROM jenis_bantuan WHERE id = p_id_bantuan;
+    END IF;
+    
+    -- Hitung total tagihan
+    SET v_total_tagihan = v_nominal_spp + p_uang_makan + p_uang_asrama - p_subsidi_uang_makan - v_nominal_bantuan;
+    SET v_sisa_tagihan = v_total_tagihan - p_total_bayar;
+    
+    -- Insert pembayaran
+    INSERT INTO pembayaran_spp (
+        nis, tahun_ajaran, bulan_bayar, nominal_spp, uang_makan, 
+        subsidi_uang_makan, uang_asrama, id_bantuan, nominal_bantuan,
+        total_tagihan, total_bayar, sisa_tagihan, tanggal_bayar, 
+        metode_bayar, petugas, status_bayar
+    ) VALUES (
+        p_nis, p_tahun_ajaran, p_bulan_bayar, v_nominal_spp, p_uang_makan,
+        p_subsidi_uang_makan, p_uang_asrama, p_id_bantuan, v_nominal_bantuan,
+        v_total_tagihan, p_total_bayar, v_sisa_tagihan, CURDATE(),
+        p_metode_bayar, p_petugas,
+        CASE WHEN v_sisa_tagihan <= 0 THEN 'lunas' ELSE 'cicil' END
+    );
+    
+END //
+
+DELIMITER ;
+
+-- 5. QUERY LAPORAN DAN PENCARIAN
+-- =============================================
+
+-- Cari siswa berdasarkan NIS atau Nama
+SELECT s.nis, s.nama, s.tingkat, s.jurusan,
+       ts.nominal as tarif_spp
+FROM siswa s
+LEFT JOIN tarif_spp ts ON s.tingkat = ts.tingkat 
+                       AND ts.tahun_ajaran = '2024/2025'
+                       AND ts.status = 'aktif'
+WHERE s.nis = '2023001' OR s.nama LIKE '%Ahmad%';
+
+-- Riwayat pembayaran siswa
+SELECT ps.*, s.nama, jb.nama_bantuan
+FROM pembayaran_spp ps
+JOIN siswa s ON ps.nis = s.nis
+LEFT JOIN jenis_bantuan jb ON ps.id_bantuan = jb.id
+WHERE ps.nis = '2023001'
+ORDER BY ps.tanggal_bayar DESC;
+
+-- Laporan pembayaran per bulan
+SELECT 
+    DATE_FORMAT(tanggal_bayar, '%Y-%m') as periode,
+    COUNT(*) as jumlah_transaksi,
+    SUM(total_bayar) as total_penerimaan,
+    AVG(total_bayar) as rata_rata_bayar
+FROM pembayaran_spp
+WHERE tanggal_bayar >= '2024-01-01'
+GROUP BY DATE_FORMAT(tanggal_bayar, '%Y-%m')
+ORDER BY periode DESC;
+
+-- Siswa yang belum bayar SPP bulan tertentu
+SELECT DISTINCT s.nis, s.nama, s.tingkat
+FROM siswa s
+WHERE s.status = 'aktif'
+AND s.nis NOT IN (
+    SELECT DISTINCT nis 
+    FROM pembayaran_spp 
+    WHERE FIND_IN_SET('januari', bulan_bayar) > 0
+    AND tahun_ajaran = '2024/2025'
+);
+
+-- Cetak kwitansi setelah pembayaran
+SELECT 
+    ps.id,
+    ps.nis,
+    s.nama,
+    s.tingkat,
+    ps.tahun_ajaran,
+    ps.bulan_bayar,
+    ps.nominal_spp,
+    ps.uang_makan,
+    ps.subsidi_uang_makan,
+    ps.uang_asrama,
+    ps.nominal_bantuan,
+    ps.total_tagihan,
+    ps.total_bayar,
+    ps.sisa_tagihan,
+    ps.tanggal_bayar,
+    ps.metode_bayar,
+    ps.petugas,
+    jb.nama_bantuan
+FROM pembayaran_spp ps
+JOIN siswa s ON ps.nis = s.nis
+LEFT JOIN jenis_bantuan jb ON ps.id_bantuan = jb.id
+WHERE ps.id = LAST_INSERT_ID();
+
+-- 6. INDEX UNTUK PERFORMA
+-- =============================================
+
+CREATE INDEX idx_siswa_nama ON siswa(nama);
+CREATE INDEX idx_pembayaran_tanggal ON pembayaran_spp(tanggal_bayar);
+CREATE INDEX idx_pembayaran_nis_tahun ON pembayaran_spp(nis, tahun_ajaran);
+CREATE INDEX idx_pembayaran_status ON pembayaran_spp(status_bayar);
